@@ -1,4 +1,12 @@
-"""Agente Vela – classifiche finali delle regate olimpiche (versione 1.9.1 del 18/11/2026, scheda 35)
+"""Agente Vela – classifiche finali delle regate olimpiche (versione 1.9.2 del 17/12/2026, scheda 34)
+
+Novità della 1.9.2 (limite delle 10.000 righe dell'API Notion, regola 11 del README):
+- una ricerca dell'API Notion restituisce al massimo 10.000 righe. Prima l'agente leggeva gli ID già
+  presenti con una ricerca sola: oltre le 10.000 righe non avrebbe visto le altre e le avrebbe
+  riscritte (doppioni). Ora la lettura è divisa in 11 ricerche: una per ciascuna delle 10 classi
+  olimpiche, più una di controllo per le righe con Classe vuota o diversa;
+- se una ricerca arriva comunque a 10.000 righe l'agente si ferma, anche in "Solo prova", senza scrivere;
+- il registro stampa le righe lette per ogni classe e il totale, da confrontare con Notion.
 
 Novità della 1.9.1: se il file indicato in eventi_vela.csv non è nel percorso esatto (es. PDF caricato
 nella cartella principale invece che in pdf/, o con maiuscole e spazi diversi) lo cerco in tutto il
@@ -161,6 +169,7 @@ FILE_TROVATI = os.path.join(CARTELLA, "eventi_trovati.csv")
 FILE_RAPPORTO = os.path.join(CARTELLA, "rapporto_vela.txt")
 CARTELLA_PAGINE = os.path.join(CARTELLA, "pagine_salvate")   # copie delle pagine lette (Artifacts)
 
+LIMITE_NOTION = 10000  # una ricerca dell'API Notion restituisce al massimo 10.000 righe (regola 11 del README)
 PAUSA_NOTION = 0.35   # secondi tra una scrittura e l'altra (Notion accetta circa 3 richieste al secondo)
 PAUSA_WEB = 1.0       # secondi tra due pagine dello stesso sito: siamo ospiti, non esageriamo
 
@@ -1117,6 +1126,11 @@ def scopri():
 
 
 # ====================================================================== NOTION
+class LimiteNotion(Exception):
+    """Una ricerca è arrivata a 10.000 righe: l'elenco degli ID è incompleto, quindi non si può scrivere.
+    È un errore a parte perché deve fermare l'agente SEMPRE, anche in "Solo prova"."""
+
+
 class ErroreRete(Exception):
     """La chiamata a Notion non è andata a buon fine per un problema di rete o di Notion stesso."""
 
@@ -1205,29 +1219,64 @@ def testo_prop(prop):
     return "".join(p.get("plain_text", "") for p in parti).strip()
 
 
+def fette_di_lettura(mappa):
+    """Le 11 ricerche in cui è divisa la lettura del db: [(etichetta, filtro), ...].
+
+    - 10 ricerche, una per classe olimpica;
+    - 1 ricerca "di controllo" per le righe con Classe vuota o diversa dalle 10: di norma trova
+      0 righe, ma garantisce che nessuna riga resti fuori.
+    Insieme coprono tutto il db e non si sovrappongono."""
+    colonna, tipo = mappa["classe"]             # es. ("Classe", "select")
+    classi = sorted(CLASSI)                     # ordine fisso, così il registro è sempre uguale
+    fette = [(c, {"property": colonna, tipo: {"equals": c}}) for c in classi]
+    fette.append(("altre (Classe vuota o diversa)", {"or": [
+        {"property": colonna, tipo: {"is_empty": True}},
+        {"and": [{"property": colonna, tipo: {"does_not_equal": c}} for c in classi]},
+    ]}))
+    return fette
+
+
 def id_esistenti(mappa):
-    """Tutti gli "ID Univoco" già presenti nel db (per non scrivere doppioni)."""
+    """Tutti gli "ID Univoco" già presenti nel db (per non scrivere doppioni).
+
+    Dalla 1.9.2 la lettura è divisa per classe (fette_di_lettura), perché una ricerca dell'API Notion
+    restituisce al massimo 10.000 righe. Se una ricerca arriva al limite solleva LimiteNotion."""
     colonna = mappa["id"][0]
-    ids, cursore, pagine = set(), None, 0
-    while True:
-        # ordine fisso (per data di creazione): senza un ordine, sfogliando migliaia di righe
-        # Notion può saltarne qualcuna, e una riga saltata verrebbe riscritta (doppione del 18/11)
-        corpo = {"page_size": 100,
-                 "sorts": [{"timestamp": "created_time", "direction": "ascending"}]}
-        if cursore:
-            corpo["start_cursor"] = cursore
-        r = notion("POST", f"/databases/{DATABASE_ID}/query", json=corpo)
-        for pagina in r["results"]:
-            pagine += 1
-            uid = testo_prop(pagina["properties"].get(colonna, {}))
-            if uid:
-                ids.add(uid.strip())
-        if not r.get("has_more"):
-            if pagine != len(ids):
-                log(f"  (righe lette in Notion: {pagine}; ID diversi: {len(ids)} → "
-                    f"{pagine - len(ids)} righe doppie o senza ID già presenti nel db)")
-            return ids
-        cursore = r["next_cursor"]
+    ids = set()                                 # gli "ID Univoco" trovati
+    viste = set()                               # id delle pagine Notion: ogni riga si conta una volta sola
+    conteggi = []                               # (classe, righe lette) per il registro
+    for etichetta, filtro in fette_di_lettura(mappa):
+        cursore, lette = None, 0
+        while True:
+            # ordine fisso (per data di creazione): senza un ordine, sfogliando migliaia di righe
+            # Notion può saltarne qualcuna, e una riga saltata verrebbe riscritta (doppione del 18/11)
+            corpo = {"page_size": 100, "filter": filtro,
+                     "sorts": [{"timestamp": "created_time", "direction": "ascending"}]}
+            if cursore:
+                corpo["start_cursor"] = cursore
+            r = notion("POST", f"/databases/{DATABASE_ID}/query", json=corpo)
+            for pagina in r["results"]:
+                lette += 1
+                viste.add(pagina["id"])
+                uid = testo_prop(pagina["properties"].get(colonna, {}))
+                if uid:
+                    ids.add(uid)
+            if lette >= LIMITE_NOTION:
+                raise LimiteNotion(f"la ricerca «{etichetta}» è arrivata a {lette} righe, il limite dell'API "
+                                   "Notion: alcune righe potrebbero non essere state lette e l'agente "
+                                   "scriverebbe doppioni. Bisogna dividere ancora la lettura "
+                                   "(per esempio per classe e anno).")
+            if not r.get("has_more"):
+                break
+            cursore = r["next_cursor"]
+        conteggi.append((etichetta, lette))
+    log(f"Righe lette in Notion: {len(viste)} in {len(conteggi)} ricerche (la più grande: "
+        f"{max(n for _, n in conteggi)} righe; limite {LIMITE_NOTION})")
+    log("  " + " · ".join(f"{e} {n}" for e, n in conteggi))
+    if len(viste) != len(ids):
+        log(f"  (righe lette in Notion: {len(viste)}; ID diversi: {len(ids)} → "
+            f"{len(viste) - len(ids)} righe doppie o senza ID già presenti nel db)")
+    return ids
 
 
 def valore_notion(tipo, v):
@@ -1547,6 +1596,8 @@ def leggi():
             mappa = leggi_schema()
             esistenti = id_esistenti(mappa)
             log(f"Barche già presenti in Notion: {len(esistenti)}")
+        except LimiteNotion as e:
+            die(str(e))                     # si ferma sempre, anche in prova
         except (SystemExit, RuntimeError, ErroreRete) as e:
             if not DRY_RUN:
                 raise
@@ -1807,7 +1858,7 @@ def leggi():
 
 # ====================================================================== MAIN
 def main():
-    log(f"Agente Vela 1.9.1 · modalità {MODALITA} · browser automatico "
+    log(f"Agente Vela 1.9.2 · modalità {MODALITA} · browser automatico "
         f"{'disponibile' if BROWSER.disponibile() else 'NON disponibile (manca playwright)'} · lettore PDF "
         f"{'disponibile' if pdfplumber else 'NON disponibile (manca pdfplumber)'}")
     log(f"Agente Vela · modalità {MODALITA} · "
